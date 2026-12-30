@@ -26,6 +26,7 @@ import shutil
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -59,6 +60,13 @@ _EXTRAS_DIRS = {
     "extras", "featurettes", "bonus", "bonus features", "special features",
     "behind the scenes", "deleted scenes", "interviews", "trailers",
 }
+
+
+# An uploader's advert for their other releases ("Other Sci-Fi ANIME, HERE"),
+# bundled into a series pack. Its contents are other programmes entirely, so
+# they are set aside like extras — but never *deleted* with them: they are
+# unrelated media somebody downloaded, and the human decides what to do.
+_PROMO_DIR = re.compile(r"^other\b.*\bhere\W*$", re.IGNORECASE)
 
 
 @dataclass
@@ -140,7 +148,10 @@ def _is_extra(source: Path, path: Path) -> bool:
     is whatever the uploader called it, not a statement about its contents.
     """
     folders = path.relative_to(source).parts[:-1]
-    return any(part.strip().lower() in _EXTRAS_DIRS for part in folders)
+    return any(
+        part.strip().lower() in _EXTRAS_DIRS or _PROMO_DIR.match(part.strip())
+        for part in folders
+    )
 
 
 def extras_dirs(source: Path) -> list[Path]:
@@ -476,7 +487,9 @@ def plan_for(source: str | Path, destinations: dict[str, str] | None = None) -> 
     return (
         _plan_tv(source, episodes)
         if episodes
-        else _plan_film(source, guesses[0][0], guesses[0][1])
+        else _plan_film(
+            source, guesses[0][0], guesses[0][1], only_film=len(guesses) == 1
+        )
     )
 
 
@@ -499,14 +512,17 @@ def _release_year(source: Path, episodes: list[tuple[Path, dict]]) -> int | None
 
 
 def _plan_tv(source: Path, episodes: list[tuple[Path, dict]]) -> TidyPlan:
-    titles = {str(g.get("title") or "").strip() for _f, g in episodes}
-    titles.discard("")
+    # Case alone is not disagreement: `MILLENNIUM` and `Millennium` in one pack
+    # are the same name typed two ways. Keep the commonest spelling.
+    spellings = Counter(str(g.get("title") or "").strip() for _f, g in episodes)
+    spellings.pop("", None)
+    titles = {t.casefold() for t in spellings}
     if len(titles) != 1:
         return TidyPlan(
             kind="tv",
-            problems=[f"files disagree on the show name: {sorted(titles)}"],
+            problems=[f"files disagree on the show name: {sorted(spellings)}"],
         )
-    parsed_title = titles.pop()
+    parsed_title = spellings.most_common(1)[0][0]
 
     release_year = _release_year(source, episodes)
     try:
@@ -618,7 +634,32 @@ def _part_title(name: str, guess: dict) -> str | None:
     return joined if joined and joined != bare else None
 
 
-def _plan_film(source: Path, media: Path, guess: dict) -> TidyPlan:
+def _release_folder_guess(source: Path, media: Path, guess: dict) -> dict | None:
+    """The release folder's own guess, for a film whose file names no year.
+
+    Some releases name the file for the group (`japhson-st1080p.mkv`) and put
+    the real title and year only on the folder around it
+    (`Super Troopers 2001 PROPER 1080p ...`). It is the same source of truth
+    `_release_year` uses for TV. Only when the file gave no year, so a properly
+    named file is never second-guessed, and only for a folder of one film.
+    """
+    if isinstance(guess.get("year"), int) or not source.is_dir():
+        return None
+    if media.parent != source:
+        return None
+    folder = guessit(source.name)
+    if folder.get("type") != "movie" or not isinstance(folder.get("year"), int):
+        return None
+    return folder if str(folder.get("title") or "").strip() else None
+
+
+def _plan_film(
+    source: Path, media: Path, guess: dict, only_film: bool = True
+) -> TidyPlan:
+    name_for_title = media.name
+    folder = _release_folder_guess(source, media, guess) if only_film else None
+    if folder:
+        guess, name_for_title = folder, source.name
     title = str(guess.get("title") or "").strip()
     release_year = guess.get("year")
     if not title:
@@ -628,7 +669,7 @@ def _plan_film(source: Path, media: Path, guess: dict) -> TidyPlan:
         # is a coin toss, so escalate rather than guess.
         return TidyPlan(kind="film", name=title, problems=[f"no year in {media.name}"])
 
-    lookup = _part_title(media.name, guess) or title
+    lookup = _part_title(name_for_title, guess) or title
     tmdb, canonical, year, problem = _resolve_tmdb("movie", lookup, release_year, None)
     if tmdb is None and lookup != title:
         # The rejoined title is a claim about where the name ends. TMDB not
