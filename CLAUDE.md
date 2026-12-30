@@ -269,6 +269,20 @@ definitions on its own service, no cron needed.
   empty — never on an escalation or failed delivery, and never other
   leftovers (a `.5` recap stays for a human). `Specials` is not on that list —
   it is season 0.
+- **A collection pack is several films, and each one is planned alone.**
+  `plan_for` used to plan `guesses[0]` and ignore the rest, so an 8-film
+  Harry Potter pack would have filed one film with no problem raised. Files
+  that parse to *different* title/year pairs now make a `films` plan with a
+  child plan per film (a feature plus a sample, or CD1/CD2, is still one film
+  — and `part` is deliberately not in the key, because half a split rip is also
+  "Part 1"). A child that is not confident is left in place and named in
+  `plan.notes`; the pack only escalates when *none* is. A film folder with no
+  feature in it is also named, since otherwise a pack missing a film looks
+  complete. Collection releases name films by instalment (`Goblet.Of.Fire`),
+  which no database knows, so `_pack_franchise` takes the franchise from the
+  folder and tries `"{franchise} and the {title}"`; only a year-matched
+  resolve counts. The pipeline delivers, scans and box-sets each film on its
+  own, so a failure part-way leaves the earlier films cleanly delivered.
 - **`guessit` takes "Part Two" out of a film's title.** `Dune Part Two 2024
   ...` parses as title `Dune` plus `part: 2`, so TMDB was asked for a *Dune*
   from 2024 and answered with the 1984 and 2021 films — ambiguous, and the

@@ -402,3 +402,50 @@ def test_a_collections_crash_does_not_fail_a_delivered_film(wired, monkeypatch, 
 
     assert outcome.ok
     assert "Collections stopped: collections.json is corrupt" in pipeline.format_outcome(outcome)
+
+
+def test_a_film_pack_is_delivered_film_by_film(wired, monkeypatch, tmp_path):
+    films = []
+    for n, tmdb in (("A", "1"), ("B", "2")):
+        root = tmp_path / f"Film {n} (2000) [tmdbid-{tmdb}].mkv"
+        films.append(TidyPlan(
+            kind="film", name=f"Film {n}", year=2000, tmdb_id=tmdb, root=root,
+            moves=[Move(source=tmp_path / f"{n}.mkv", target=root)],
+        ))
+    pack = TidyPlan(
+        kind="films", name="Pack", children=films,
+        moves=[m for f in films for m in f.moves],
+        notes=["not filed — Folder C: no feature file in it"],
+    )
+    monkeypatch.setattr(pipeline, "plan_for", lambda src: pack)
+
+    outcome = pipeline.run(wired["torrent"], CONFIG)
+
+    assert outcome.ok, outcome.message
+    assert wired["executed"] == [pack]                       # one tidy for the lot
+    assert wired["delivered"] == [(str(f.root), "/mnt/data/film") for f in films]
+    assert wired["scanned"] == [f"/mnt/data/film/{f.root.name}" for f in films]
+    assert wired["assigned"] == ["1", "2"]
+    assert "2 films" in outcome.message
+    assert "Folder C" in pipeline.format_outcome(outcome)
+
+
+def test_a_delivery_failure_part_way_names_what_already_landed(wired, monkeypatch, tmp_path):
+    import transfer
+
+    films = [
+        TidyPlan(kind="film", name=n, year=2000, tmdb_id=str(i),
+                 root=tmp_path / f"{n}.mkv",
+                 moves=[Move(source=tmp_path / f"s{n}", target=tmp_path / f"{n}.mkv")])
+        for i, n in enumerate("AB")
+    ]
+    pack = TidyPlan(kind="films", name="Pack", children=films,
+                    moves=[m for f in films for m in f.moves])
+    monkeypatch.setattr(pipeline, "plan_for", lambda src: pack)
+    results = iter([0, 1])
+    monkeypatch.setattr(transfer, "transfer_local", lambda s, d: next(results))
+
+    outcome = pipeline.run(wired["torrent"], CONFIG)
+
+    assert not outcome.ok and outcome.stage == "deliver"
+    assert outcome.details == ["already delivered: /mnt/data/film/A.mkv"]

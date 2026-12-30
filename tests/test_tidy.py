@@ -12,7 +12,16 @@ import pytest
 
 from torrent_agent import tidy
 
-BIG = 60 * 1024 * 1024  # over the junk threshold
+# Real media is 50MB+, but writing that per test filled a 28GB disk with pytest
+# temp dirs. The threshold is scaled down for the tests instead: BIG is over it,
+# the 1024-byte "sample" files elsewhere are under it.
+_TEST_MIN_BYTES = 32 * 1024
+BIG = 64 * 1024
+
+
+@pytest.fixture(autouse=True)
+def _small_media_threshold(monkeypatch):
+    monkeypatch.setattr(tidy, "_MIN_MEDIA_BYTES", _TEST_MIN_BYTES)
 
 
 def _mk(path, size=BIG):
@@ -745,3 +754,111 @@ def test_a_files_own_year_beats_the_folders(tmp_path, monkeypatch):
     tidy.plan_for(src)
 
     assert asked[0][1] == 2024
+
+
+# --- collections: a pack of several different films --------------------------
+
+
+def _pack(tmp_path, names, name="Harry.Potter.Complete.Collection.2001-2011.1080p.BluRay"):
+    root = tmp_path / name
+    for n in names:
+        _mk(root / n / f"{n}.mkv")
+    return root
+
+
+def _known(table):
+    """A _resolve_tmdb that only knows the titles in `table`."""
+    seen = []
+
+    def _resolve(mt, title, year, imdb):
+        seen.append(title)
+        if title in table:
+            return table[title], title, year, ""
+        return None, title, year, ""
+
+    return _resolve, seen
+
+
+def test_a_pack_of_different_films_plans_every_film(monkeypatch, tmp_path):
+    pack = _pack(tmp_path, ["Goblet.Of.Fire.2005.1080p", "Prisoner.Of.Azkaban.2004.1080p"])
+    resolve, _ = _known({
+        "Harry Potter and the Goblet Of Fire": "674",
+        "Harry Potter and the Prisoner Of Azkaban": "673",
+    })
+    monkeypatch.setattr(tidy, "_resolve_tmdb", resolve)
+
+    plan = tidy.plan_for(pack)
+
+    assert plan.kind == "films" and plan.confident
+    assert [c.tmdb_id for c in plan.children] == ["674", "673"]
+    assert len(plan.moves) == 2
+    # Delivered from the downloads directory, not from inside the pack folder.
+    assert all(c.root.parent == tmp_path for c in plan.children)
+    assert plan.children[0].root.name == (
+        "Harry Potter and the Goblet Of Fire (2005) [tmdbid-674].mkv"
+    )
+
+
+def test_pack_is_never_planned_as_its_first_film_alone(monkeypatch, tmp_path):
+    # The original bug: guesses[0] was planned and the other films silently
+    # ignored, with no problem raised.
+    pack = _pack(tmp_path, ["Goblet.Of.Fire.2005.1080p", "Prisoner.Of.Azkaban.2004.1080p"])
+    monkeypatch.setattr(tidy, "_resolve_tmdb", lambda mt, t, y, i: ("1", t, y, ""))
+    plan = tidy.plan_for(pack)
+    assert plan.kind == "films" and len(plan.children) == 2
+
+
+def test_a_feature_and_a_sample_are_still_one_film(monkeypatch, tmp_path):
+    root = tmp_path / "Some.Film.2010.1080p"
+    _mk(root / "Some.Film.2010.1080p.mkv")
+    _mk(root / "Sample" / "Some.Film.2010.1080p.sample.mkv")
+    monkeypatch.setattr(tidy, "_resolve_tmdb", lambda mt, t, y, i: ("5", t, y, ""))
+    assert tidy.plan_for(root).kind == "film"
+
+
+def test_a_film_that_does_not_resolve_is_left_out_and_named(monkeypatch, tmp_path):
+    pack = _pack(tmp_path, ["Goblet.Of.Fire.2005.1080p", "Mystery.Film.2006.1080p"])
+    resolve, _ = _known({"Harry Potter and the Goblet Of Fire": "674"})
+    ambiguous = lambda mt, t, y, i: (
+        (None, t, y, "ambiguous TMDB match — candidates: A, B")
+        if t == "Mystery Film" else resolve(mt, t, y, i)
+    )
+    monkeypatch.setattr(tidy, "_resolve_tmdb", ambiguous)
+
+    plan = tidy.plan_for(pack)
+
+    assert plan.confident and [c.tmdb_id for c in plan.children] == ["674"]
+    assert any("Mystery.Film" in n and "ambiguous" in n for n in plan.notes)
+
+
+def test_a_film_folder_with_no_feature_is_reported_not_dropped(monkeypatch, tmp_path):
+    pack = _pack(tmp_path, ["Goblet.Of.Fire.2005.1080p", "Prisoner.Of.Azkaban.2004.1080p"])
+    _mk(pack / "Chamber.Of.Secrets.2002" / "sample.mkv", size=1024)  # under the threshold
+    monkeypatch.setattr(tidy, "_resolve_tmdb", lambda mt, t, y, i: ("1", t, y, ""))
+
+    plan = tidy.plan_for(pack)
+
+    assert len(plan.children) == 2
+    assert any("Chamber.Of.Secrets" in n and "no feature" in n for n in plan.notes)
+
+
+def test_a_pack_with_no_identifiable_film_escalates(monkeypatch, tmp_path):
+    pack = _pack(tmp_path, ["Aaa.Film.2005.1080p", "Bbb.Film.2004.1080p"])
+    monkeypatch.setattr(tidy, "_resolve_tmdb", lambda mt, t, y, i: (None, t, y, "ambiguous"))
+    plan = tidy.plan_for(pack)
+    assert not plan.confident and plan.problems
+
+
+def test_franchise_comes_from_the_pack_folder():
+    p = tidy._pack_franchise
+    from pathlib import Path
+    assert p(Path("Harry.Potter.Complete.Collection.2001-2011.1080p.BluRay.x264.DTS-ETRG")) == "Harry Potter"
+    assert p(Path("1080p.BluRay")) == ""
+
+
+def test_franchise_title_not_prefixed_twice():
+    assert tidy._franchise_titles("Harry Potter", "Harry Potter and the Goblet") == []
+    assert tidy._franchise_titles("", "Goblet Of Fire") == []
+    assert tidy._franchise_titles("Harry Potter", "Goblet Of Fire")[0] == (
+        "Harry Potter and the Goblet Of Fire"
+    )

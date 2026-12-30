@@ -45,7 +45,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     execute(plan)
-    print(f"\nTidied into: {plan.root}")
+    for unit in plan.children or [plan]:
+        print(f"\nTidied into: {unit.root}")
     return 0
 
 
