@@ -14,6 +14,7 @@ And two periodic ones, each a `Type=oneshot` service plus a `.timer`:
 | Timer | What it does | Why on a schedule |
 |---|---|---|
 | `torrent-agent-doctor.timer` | `scripts/doctor_alert.py` daily | Every check in the doctor is for something that fails *silently*. Until this existed they only ran when a human thought to type them — which is the moment they are least likely to be needed |
+| `torrent-agent-vpnwatch.timer` | `scripts/vpn_watchdog.py` every 2 min | gluetun once hung in `stopping` for 15 days after a self-restart, with no VPN, no port and no alert (the alert path runs through gluetun's proxy). Restarts gluetun and Deluge if it is still not `running` after 5 min, at most once an hour |
 | `torrent-agent-prune.timer` | `scripts/prune.py --apply` daily | Disk fills monotonically otherwise. **Deletes nothing** until `[prune] enabled = true` — see below |
 
 It is the **timer** that gets enabled, not the oneshot service. The oneshots
@@ -31,7 +32,7 @@ account that owns `~/.config/deluge` and the virtualenv.
 systemctl --user enable --now torrent-agent-bot torrent-agent-notifier \
   torrent-agent-pfsync torrent-agent-sub
 systemctl --user enable --now torrent-agent-doctor.timer \
-  torrent-agent-prune.timer
+  torrent-agent-prune.timer torrent-agent-vpnwatch.timer
 ```
 
 The units are templates carrying `__REPO__`; `install-units.sh` substitutes
