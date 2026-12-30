@@ -642,3 +642,106 @@ def test_an_alternate_title_that_does_not_fit_the_files_still_escalates(
 
     assert not plan.confident
     assert any("no match" in p for p in plan.problems)
+
+
+def test_promo_folders_of_other_shows_do_not_stop_a_series_filing(tmp_path, monkeypatch):
+    """A Millennium pack bundled 78 files of other programmes under folders
+    named "Other Sci-Fi ANIME, HERE" and the like, so the show name was never
+    unique. They are advertising for the uploader's other releases: set aside,
+    not classified.
+    """
+    show = {"id": 1, "name": "Millennium", "premiered": "1996-10-25", "externals": {}}
+    monkeypatch.setattr(tidy, "tvmaze_show", lambda t, y=None: show)
+    monkeypatch.setattr(tidy, "tvmaze_episodes", lambda sid: {(1, 1): "Pilot"})
+    monkeypatch.setattr(tidy, "_resolve_tmdb", lambda mt, t, y, imdb: ("4330", t, y, ""))
+
+    src = tmp_path / "MILLENNIUM (1996-1999) - Complete S01-S03"
+    _mk(src / "Season 1" / "MILLENNIUM - S01 E01 - Pilot (576p).mp4")
+    _mk(src / "Other Sci-Fi ANIME, HERE" / "GUNDAM - S01 E01 - Rise.mp4")
+    _mk(src / "Other SCI-FI Movies and TV Shows, HERE" / "ROBOCOP (1987).mp4")
+
+    plan = tidy.plan_for(src)
+
+    assert plan.confident, plan.problems
+    assert len(plan.moves) == 1
+
+
+def test_promo_folders_are_never_deleted_with_the_extras(tmp_path):
+    """Extras are deleted after delivery; somebody else's films are not."""
+    src = tmp_path / "Release"
+    _mk(src / "Extras" / "Featurette.mp4")
+    _mk(src / "Other Sci-Fi ANIME, HERE" / "GUNDAM - S01 E01.mp4")
+
+    assert [d.name for d in tidy.extras_dirs(src)] == ["Extras"]
+
+
+def test_a_show_name_typed_in_two_cases_is_one_name(tmp_path, monkeypatch):
+    show = {"id": 1, "name": "Millennium", "premiered": "1996-10-25", "externals": {}}
+    asked = []
+    monkeypatch.setattr(
+        tidy, "tvmaze_show", lambda t, y=None: asked.append(t) or show
+    )
+    monkeypatch.setattr(
+        tidy, "tvmaze_episodes", lambda sid: {(1, 1): "Pilot", (1, 2): "Gehenna"}
+    )
+    monkeypatch.setattr(tidy, "_resolve_tmdb", lambda mt, t, y, imdb: ("4330", t, y, ""))
+
+    src = tmp_path / "Millennium 1996 S01"
+    _mk(src / "MILLENNIUM - S01 E01 - Pilot.mp4")
+    _mk(src / "Millennium - S01 E02 - Gehenna.mp4")
+
+    plan = tidy.plan_for(src)
+
+    assert plan.confident, plan.problems
+    assert asked[0] in {"MILLENNIUM", "Millennium"}
+
+
+def _stub_film(monkeypatch):
+    asked = []
+
+    def resolve(mt, title, year, imdb):
+        asked.append((title, year))
+        return "39939", title, year, ""
+
+    monkeypatch.setattr(tidy, "_resolve_tmdb", resolve)
+    return asked
+
+
+def test_a_film_named_for_the_group_takes_its_title_and_year_from_the_folder(
+    tmp_path, monkeypatch
+):
+    """`japhson-st1080p.mkv` says nothing; the folder around it says it all."""
+    asked = _stub_film(monkeypatch)
+    src = tmp_path / "Super.Troopers.2001.PROPER.1080p.BluRay.x264-Japhson[hotpena]"
+    _mk(src / "japhson-st1080p.mkv")
+
+    plan = tidy.plan_for(src)
+
+    assert plan.confident, plan.problems
+    assert asked == [("Super Troopers", 2001)]
+    assert plan.root.name == "Super Troopers (2001) [tmdbid-39939].mkv"
+
+
+def test_a_folder_year_is_not_borrowed_for_a_bare_file_or_a_nested_one(
+    tmp_path, monkeypatch
+):
+    _stub_film(monkeypatch)
+    # A lone file has no folder to speak for it.
+    lone = tmp_path / "japhson-st1080p.mkv"
+    _mk(lone)
+    assert not tidy.plan_for(lone).confident
+
+    # A file buried in a subfolder is not what the release folder names.
+    nested = tmp_path / "Super.Troopers.2001.1080p"
+    _mk(nested / "Sample" / "japhson-st1080p.mkv")
+    assert not tidy.plan_for(nested).confident
+
+
+def test_a_files_own_year_beats_the_folders(tmp_path, monkeypatch):
+    asked = _stub_film(monkeypatch)
+    src = tmp_path / "Dune.Collection.2021.1080p"
+    _mk(src / "Dune.Part.Two.2024.1080p.mkv")
+
+    tidy.plan_for(src)
+
+    assert asked[0][1] == 2024

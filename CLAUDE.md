@@ -61,10 +61,19 @@ Units live in `deploy/systemd/`, and their paths assume
 | `sub` | Reconciles followed series — fetches episodes as they air |
 | `pfsync` | Keeps Deluge's listen port on gluetun's rotating forwarded port |
 
-Plus three **timers** (oneshot service + `.timer`, enabled via the timer, not
+Plus the **timers** (oneshot service + `.timer`, enabled via the timer, not
 the service): `doctor` (health check, alerts on change) and `prune` (disk
 reclaim, **disarmed by default**).
 
+- **`vpnwatch` (timer, every 2 min) restarts a gluetun stuck mid-restart.**
+  On 2026-12-07 gluetun's own healthcheck restart logged `[vpn] stopping` and
+  never came back: 15 days with no VPN or forwarded port. The fail-safes held
+  (nothing leaked) but nothing recovered, and the doctor alert could not get
+  out because the bot's Telegram traffic uses gluetun's proxy. `scripts/
+  vpn_watchdog.py` restarts gluetun *and* Deluge (it lives in gluetun's netns)
+  if the status is still `stopping`/`stopped` after a 5 min grace, at most once
+  an hour. The grace and cooldown are load-bearing: without them it fights
+  gluetun's normal self-restart or loops on a tunnel a restart cannot fix.
 - **After `git pull` on the server, restart *all four*.** Python holds the old
   module in memory, and this has bitten twice: a fix deployed but not running
   looks exactly like a fix that did not work. `deploy/update.sh` does it, and

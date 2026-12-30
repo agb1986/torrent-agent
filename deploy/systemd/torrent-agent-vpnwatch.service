@@ -1,0 +1,15 @@
+[Unit]
+Description=Restart gluetun if it is stuck mid-restart
+Documentation=https://github.com/agb1986/torrent-agent
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=__REPO__
+# Telegram token and allowlist, for the "I restarted it" message.
+EnvironmentFile=__REPO__/.env.bot
+ExecStart=__REPO__/.venv/bin/python -u __REPO__/scripts/vpn_watchdog.py
+# No Restart=: the timer is the retry, and the script has its own cooldown.
+
+# No [Install] section on purpose: enable the .timer, not this.

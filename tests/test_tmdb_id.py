@@ -240,3 +240,70 @@ def test_films_by_director_filters_out_entities_with_no_label(monkeypatch):
 def test_films_by_director_returns_empty_when_no_person_found(monkeypatch):
     monkeypatch.setattr(tmdb_id, "_wikidata_person_qid", lambda name: None)
     assert tmdb_id.films_by_director("Nobody At All") == []
+
+
+# --- transient network failures are retried ---------------------------------
+
+class _Resp:
+    def __init__(self, body):
+        self._body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self, *a):
+        return self._body
+
+
+def _patch_urlopen(monkeypatch, outcomes):
+    calls = []
+
+    def fake(req, timeout=None):
+        calls.append(1)
+        out = outcomes[len(calls) - 1]
+        if isinstance(out, Exception):
+            raise out
+        return _Resp(out)
+
+    monkeypatch.setattr(tmdb_id.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(tmdb_id.time, "sleep", lambda s: None)
+    return calls
+
+
+def test_get_json_retries_a_dropped_tls_connection(monkeypatch):
+    import ssl
+
+    calls = _patch_urlopen(
+        monkeypatch, [ssl.SSLEOFError("EOF occurred in violation of protocol"), b'{"ok": 1}']
+    )
+    assert tmdb_id._get_json("https://x", {}) == {"ok": 1}
+    assert len(calls) == 2
+
+
+def test_get_json_gives_up_after_the_attempt_limit(monkeypatch):
+    import urllib.error
+
+    err = urllib.error.URLError("down")
+    calls = _patch_urlopen(monkeypatch, [err] * tmdb_id._ATTEMPTS)
+    try:
+        tmdb_id._get_json("https://x", {})
+        raise AssertionError("should have raised")
+    except urllib.error.URLError:
+        pass
+    assert len(calls) == tmdb_id._ATTEMPTS
+
+
+def test_get_json_does_not_retry_a_client_error(monkeypatch):
+    import urllib.error
+
+    err = urllib.error.HTTPError("https://x", 404, "nf", {}, None)
+    calls = _patch_urlopen(monkeypatch, [err, b"{}"])
+    try:
+        tmdb_id._get_json("https://x", {})
+        raise AssertionError("should have raised")
+    except urllib.error.HTTPError:
+        pass
+    assert len(calls) == 1
