@@ -173,23 +173,30 @@ def run(torrent: dict[str, Any], config: dict[str, Any]) -> Outcome:
         return Outcome(False, "tidy", f"Tidy failed for {name}: {exc}", plan=plan)
 
     # 5. Deliver. On the server this is a move onto the same filesystem; from
-    #    a laptop it is still rsync. transfer.py decides which.
-    dest = _destination_for(plan.kind, config)
-    if not dest:
-        return Outcome(
-            False, "deliver", f"No [server.destinations] entry for {plan.kind}.",
-            plan=plan,
+    #    a laptop it is still rsync. transfer.py decides which. A collection is
+    #    one unit per film, each delivered, scanned and collected on its own, so
+    #    a failure part-way leaves the earlier films cleanly in the library.
+    units = plan.children or [plan]
+    landed_paths: list[str] = []
+    dest = ""
+    for unit in units:
+        dest = _destination_for(unit.kind, config) or ""
+        if not dest:
+            return Outcome(
+                False, "deliver", f"No [server.destinations] entry for {unit.kind}.",
+                plan=plan, details=[f"already delivered: {p}" for p in landed_paths],
+            )
+        code = (
+            transfer.transfer_local(str(unit.root), dest)
+            if transfer.server_is_local()
+            else transfer.transfer(str(unit.root), transfer.build_remote(dest))
         )
-    code = (
-        transfer.transfer_local(str(plan.root), dest)
-        if transfer.server_is_local()
-        else transfer.transfer(str(plan.root), transfer.build_remote(dest))
-    )
-    if code != 0:
-        return Outcome(
-            False, "deliver", f"Delivery of {plan.root.name} failed (exit {code}).",
-            plan=plan,
-        )
+        if code != 0:
+            return Outcome(
+                False, "deliver", f"Delivery of {unit.root.name} failed (exit {code}).",
+                plan=plan, details=[f"already delivered: {p}" for p in landed_paths],
+            )
+        landed_paths.append(f"{dest}/{unit.root.name}")
 
     # 5b. The extras tidy set aside. The episodes are safely delivered, so
     #     nothing is lost if this fails — it is only disk.
@@ -205,40 +212,45 @@ def run(torrent: dict[str, Any], config: dict[str, Any]) -> Outcome:
     # 6. Tell Jellyfin. Best-effort by design: the files have landed, so a
     #    failed scan is a nuisance, not a lost download. Jellyfin is a video
     #    library — a manga delivery has nothing for it to scan.
-    landed = f"{dest}/{plan.root.name}"
     jellyfin_ok = True
-    if plan.kind in ("tv", "film"):
-        # scan_jellyfin swallows its own errors and reports them on stdout, so
-        # watch the printed output rather than trusting the absence of an
-        # exception — otherwise the summary claims a scan that never happened.
-        try:
-            import io
-            from contextlib import redirect_stdout
-
-            buf = io.StringIO()
-            with redirect_stdout(buf):
-                transfer.scan_jellyfin(landed)
-            printed = buf.getvalue()
-            print(printed, end="")
-            jellyfin_ok = "[WARN]" not in printed
-        except Exception as exc:  # noqa: BLE001 - never fail a delivered file
-            log.warning("Jellyfin scan failed: %s", exc)
-            jellyfin_ok = False
-
-    # 7. Collections, films only. After the scan, because the film has to be
-    #    a Jellyfin item before it can join anything — and skipped when the
-    #    scan failed, since the wait would only run out.
     collections: list[str] = []
-    if plan.kind == "film" and plan.tmdb_id and jellyfin_ok:
-        try:
-            assigned = boxsets.assign(plan.tmdb_id, config)
-        except Exception as exc:  # noqa: BLE001 - never fail a delivered file
-            log.warning("collections failed: %s", exc)
-            assigned = None
-            collections = [f"Collections stopped: {exc}"]
-        if assigned is not None:
-            collections = assigned.lines()
+    for unit, landed in zip(units, landed_paths):
+        unit_ok = True
+        if unit.kind in ("tv", "film"):
+            # scan_jellyfin swallows its own errors and reports them on stdout,
+            # so watch the printed output rather than trusting the absence of
+            # an exception — otherwise the summary claims a scan that never
+            # happened.
+            try:
+                import io
+                from contextlib import redirect_stdout
 
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    transfer.scan_jellyfin(landed)
+                printed = buf.getvalue()
+                print(printed, end="")
+                unit_ok = "[WARN]" not in printed
+            except Exception as exc:  # noqa: BLE001 - never fail a delivered file
+                log.warning("Jellyfin scan failed: %s", exc)
+                unit_ok = False
+        jellyfin_ok = jellyfin_ok and unit_ok
+
+        # 7. Collections, films only. After the scan, because the film has to
+        #    be a Jellyfin item before it can join anything — and skipped when
+        #    the scan failed, since the wait would only run out.
+        if unit.kind == "film" and unit.tmdb_id and unit_ok:
+            try:
+                assigned = boxsets.assign(unit.tmdb_id, config)
+            except Exception as exc:  # noqa: BLE001 - never fail a delivered file
+                log.warning("collections failed: %s", exc)
+                who = f"{unit.name}: " if len(units) > 1 else ""
+                collections.append(f"{who}Collections stopped: {exc}")
+            else:
+                if assigned is not None:
+                    collections += assigned.lines()
+
+    landed = landed_paths[0] if len(landed_paths) == 1 else dest
     # The automated pipeline has no other artifact-writing analog — log_tidy.py
     # is only invoked by the interactive tidy-files skill's manual pipe — so
     # this is the only place an autodelivered item reaches ai-data-store.
@@ -249,10 +261,15 @@ def run(torrent: dict[str, Any], config: dict[str, Any]) -> Outcome:
         data={"kind": plan.kind, "name": plan.name, "delivered_to": landed},
     )
 
+    message = (
+        f"Delivered {units[0].root.name}" if len(units) == 1
+        else f"Delivered {len(units)} films from {plan.name}"
+    )
     return Outcome(
-        True, "done", f"Delivered {plan.root.name}", plan=plan, delivered_to=landed,
+        True, "done", message, plan=plan, delivered_to=landed,
         jellyfin_ok=jellyfin_ok, collections=collections, cleanup=cleanup,
     )
+
 
 
 def format_outcome(outcome: Outcome) -> str:

@@ -77,7 +77,7 @@ class Move:
 
 @dataclass
 class TidyPlan:
-    kind: str                       # "tv" | "film" | "manga"
+    kind: str                       # "tv" | "film" | "films" | "manga"
     name: str = ""
     year: int | None = None
     tmdb_id: str | None = None
@@ -86,6 +86,9 @@ class TidyPlan:
     problems: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     left_behind: list[Path] = field(default_factory=list)
+    # A pack of several films: one plan per film. `moves` is their union, so
+    # execute() needs no special case; delivery walks `children` instead.
+    children: list["TidyPlan"] = field(default_factory=list)
 
     @property
     def confident(self) -> bool:
@@ -484,12 +487,21 @@ def plan_for(source: str | Path, destinations: dict[str, str] | None = None) -> 
             kind="unknown",
             problems=["directory mixes episodes and films — needs a human"],
         )
-    return (
-        _plan_tv(source, episodes)
-        if episodes
-        else _plan_film(
-            source, guesses[0][0], guesses[0][1], only_film=len(guesses) == 1
-        )
+    if episodes:
+        return _plan_tv(source, episodes)
+
+    # Several files are not several films: a feature plus a sample, or CD1 and
+    # CD2, is one film. Only files that parse to *different* title/year pairs
+    # are a pack. (Not `part`: half of a split rip is also "Part 1", and the
+    # year is what tells two real instalments like Deathly Hallows apart.)
+    films: dict[tuple[str, Any], tuple[Path, dict]] = {}
+    for f, g in guesses:  # largest first, so the feature represents its film
+        key = (str(g.get("title") or "").strip().casefold(), g.get("year"))
+        films.setdefault(key, (f, g))
+    if len(films) > 1 and source.is_dir():
+        return _plan_film_pack(source, list(films.values()))
+    return _plan_film(
+        source, guesses[0][0], guesses[0][1], only_film=len(guesses) == 1
     )
 
 
@@ -653,8 +665,39 @@ def _release_folder_guess(source: Path, media: Path, guess: dict) -> dict | None
     return folder if str(folder.get("title") or "").strip() else None
 
 
+# Words a collection folder adds to the franchise name.
+_PACK_WORDS = re.compile(
+    r"\b(complete|collection|saga|trilogy|quadrilogy|pentalogy|anthology|"
+    r"box ?set|films?|movies?|series|pack|\d{4})\b",
+    re.IGNORECASE,
+)
+
+
+def _pack_franchise(source: Path) -> str:
+    """`Harry Potter` from `Harry.Potter.Complete.Collection.2001-2011.1080p…`.
+
+    Collection releases name each film for its instalment (`Goblet.Of.Fire`),
+    which no database knows. The franchise lives only on the folder around
+    them. Empty when the folder says nothing usable.
+    """
+    title = str(guessit(source.name).get("title") or "")
+    return re.sub(r"\s+", " ", _PACK_WORDS.sub(" ", title)).strip()
+
+
+def _franchise_titles(franchise: str, title: str) -> list[str]:
+    """Lookup candidates for an instalment named without its franchise."""
+    if not franchise or title.casefold().startswith(franchise.casefold()):
+        return []
+    return [f"{franchise} and the {title}", f"{franchise} {title}"]
+
+
 def _plan_film(
-    source: Path, media: Path, guess: dict, only_film: bool = True
+    source: Path,
+    media: Path,
+    guess: dict,
+    only_film: bool = True,
+    dest_dir: Path | None = None,
+    franchise: str = "",
 ) -> TidyPlan:
     name_for_title = media.name
     folder = _release_folder_guess(source, media, guess) if only_film else None
@@ -676,6 +719,16 @@ def _plan_film(
         # knowing it means the claim was wrong, not that the film is unknown —
         # so ask again with the title guessit gave, and report that answer.
         tmdb, canonical, year, problem = _resolve_tmdb("movie", title, release_year, None)
+    if tmdb is None and not problem:
+        # Still unknown, and not ambiguous: in a collection the file may name
+        # only the instalment. Each candidate is a claim about the full title,
+        # so only a *match on the year* counts (resolve enforces it); no match
+        # leaves the answer above untouched.
+        for candidate in _franchise_titles(franchise, title):
+            t2, c2, y2, p2 = _resolve_tmdb("movie", candidate, release_year, None)
+            if t2 is not None and not p2:
+                tmdb, canonical, year, problem = t2, c2, y2, ""
+                break
     plan = TidyPlan(kind="film", name=canonical, year=year, tmdb_id=tmdb)
     if problem:
         plan.problems.append(problem)
@@ -683,9 +736,49 @@ def _plan_film(
     base = safe_name(f"{canonical} ({year})")
     if tmdb:
         base += f" [tmdbid-{tmdb}]"
-    parent = source.parent if source.is_dir() else source.parent
+    parent = dest_dir or source.parent
     plan.root = parent / f"{base}{media.suffix}"
     plan.moves.append(Move(source=media, target=plan.root))
+    plan.left_behind = _unclaimed(source, plan)
+    return plan
+
+
+def _plan_film_pack(source: Path, films: list[tuple[Path, dict]]) -> TidyPlan:
+    """A collection: plan each film by itself, deliver the ones that are sure.
+
+    Each film has to be confident on its own terms. One that is not — no year,
+    no TMDB match, a folder with no feature in it — is left where it is and
+    named in `notes`, rather than holding the other seven hostage or being
+    guessed at. Only when *nothing* is confident does the pack escalate.
+    """
+    franchise = _pack_franchise(source)
+    plan = TidyPlan(kind="films", name=source.name)
+    problems: list[str] = []
+    for media, guess in sorted(films, key=lambda x: x[0].name):
+        child = _plan_film(
+            media, media, guess, only_film=False,
+            dest_dir=source.parent, franchise=franchise,
+        )
+        if child.confident:
+            plan.children.append(child)
+            plan.moves.extend(child.moves)
+        else:
+            problems += [f"{media.parent.name}: {p}" for p in child.problems]
+            plan.notes.append(f"not filed — {media.parent.name}: "
+                              + "; ".join(child.problems or ["no plan"]))
+
+    # A film folder with no feature in it (a sample, screenshots, an NFO) is
+    # invisible to the grouping above, and silently dropping it is how a pack
+    # that is missing a film looks complete.
+    seen = {m.source.parent for c in plan.children for m in c.moves}
+    seen |= {m.parent for m, _g in films}
+    for sub in sorted(p for p in source.iterdir() if p.is_dir()):
+        if not any(sub == d or sub in d.parents for d in seen):
+            plan.notes.append(f"not filed — {sub.name}: no feature file in it "
+                              "(incomplete download?)")
+
+    if not plan.children:
+        plan.problems = problems or ["no film in the pack could be identified"]
     plan.left_behind = _unclaimed(source, plan)
     return plan
 
