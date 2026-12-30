@@ -20,3 +20,11 @@ def _isolate_error_report(tmp_path, monkeypatch):
     from torrent_agent import error_report
 
     monkeypatch.setattr(error_report, "PATH", tmp_path / "error-report.json")
+
+
+@pytest.fixture(autouse=True)
+def _no_retry_backoff(monkeypatch):
+    """Retrying a flaky lookup is real behaviour; sleeping for it in tests is not."""
+    import tmdb_id
+
+    monkeypatch.setattr(tmdb_id, "_BACKOFF", 0)

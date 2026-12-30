@@ -30,6 +30,7 @@ import argparse
 import json
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -43,6 +44,8 @@ from torrent_agent.config import load_config
 
 USER_AGENT = "torrent-agent/1.0 (https://github.com/agb1986/torrent-agent)"
 TIMEOUT = 20
+_ATTEMPTS = 3
+_BACKOFF = 1.5  # seconds, scaled by attempt number
 
 # The Wikidata property holding the TMDB id, per media type. Doubles as the
 # type filter: only films carry P4947, only TV series carry P4983.
@@ -66,8 +69,24 @@ def _get_json(url: str, params: dict[str, str]) -> dict:
         f"{url}?{query}",
         headers={"Accept": "application/json", "User-Agent": USER_AGENT},
     )
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as response:
-        return json.load(response)
+    # Wikidata drops the odd TLS connection (`EOF occurred in violation of
+    # protocol`) and the next attempt works. Without a retry that blip
+    # escalated a perfectly fileable download. Only network-level failures and
+    # 429/5xx are retried; a 4xx is an answer, and retrying it just hammers.
+    for attempt in range(_ATTEMPTS):
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 429 and exc.code < 500:
+                raise
+            if attempt == _ATTEMPTS - 1:
+                raise
+        except OSError:  # URLError, ssl.SSLError, timeouts, resets
+            if attempt == _ATTEMPTS - 1:
+                raise
+        time.sleep(_BACKOFF * (attempt + 1))
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 # --------------------------------------------------------------------------- #
